@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+target/
+dist/
+build/
+
+# Go binaries
+wiki-ingest/wiki-ingest
+*.exe
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Env files
+.env
+.env.local
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
