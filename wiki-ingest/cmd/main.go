@@ -11,14 +11,16 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/IBM/sarama"
 )
 
 const (
-	sseURL      = "https://stream.wikimedia.org/v2/stream/recentchange"
-	kafkaBroker = "localhost:9092"
-	kafkaTopic  = "wiki-edits"
+	sseURL          = "https://stream.wikimedia.org/v2/stream/recentchange"
+	kafkaBroker     = "localhost:9092"
+	topicHumanEdits = "wiki-edits-human"
+	topicBotEdits   = "wiki-edits-bot"
 )
 
 // WikiChange holds the filtered fields from Wikipedia's recent changes stream.
@@ -26,7 +28,9 @@ type WikiChange struct {
 	User       string `json:"user"`
 	Bot        bool   `json:"bot"`
 	ServerName string `json:"server_name"`
+	Title      string `json:"title"`
 	Timestamp  int64  `json:"timestamp"`
+	Comment    string `json:"comment"`
 }
 
 func main() {
@@ -59,69 +63,101 @@ func main() {
 		cancel()
 	}()
 
-	// Counter for processed events
+	// Counter for processed events (global across reconnects)
 	var processed uint64
 	var totalReceived uint64
 
-	log.Println("Connecting to SSE stream:", sseURL)
+	client := &http.Client{Timeout: 0}
 
-	// --- Direct HTTP SSE Client ---
-	req, err := http.NewRequestWithContext(ctx, "GET", sseURL, nil)
-	if err != nil {
-		log.Fatalf("Failed to create request: %v", err)
+	// Reconnect backoff: start 5s, cap 60s
+	backoff := 5 * time.Second
+	const maxBackoff = 60 * time.Second
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Printf("Shutting down. Total edits processed: %d", atomic.LoadUint64(&processed))
+			return
+		default:
+		}
+
+		log.Println("Connecting to SSE stream:", sseURL)
+		req, err := http.NewRequestWithContext(ctx, "GET", sseURL, nil)
+		if err != nil {
+			log.Printf("Failed to create request: %v", err)
+			time.Sleep(backoff)
+			if backoff < maxBackoff {
+				backoff += 5 * time.Second
+			}
+			continue
+		}
+		req.Header.Set("User-Agent", "wiki-ingest/1.0")
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Cache-Control", "no-cache")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Printf("Failed to connect: %v; reconnecting in %v", err, backoff)
+			time.Sleep(backoff)
+			if backoff < maxBackoff {
+				backoff += 5 * time.Second
+			}
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			log.Printf("SSE returned status %d; reconnecting in %v", resp.StatusCode, backoff)
+			time.Sleep(backoff)
+			if backoff < maxBackoff {
+				backoff += 5 * time.Second
+			}
+			continue
+		}
+
+		// Connection ok — reset backoff for next time
+		backoff = 5 * time.Second
+		log.Println("Connected to SSE stream, reading events...")
+
+		// Read until stream ends or error (server/proxy often close long-lived connections)
+		streamErr := readSSEStream(ctx, resp, &processed, &totalReceived, producer)
+		resp.Body.Close()
+
+		if streamErr != nil {
+			log.Printf("Stream ended: %v; reconnecting in %v", streamErr, backoff)
+		}
+		time.Sleep(backoff)
+		if backoff < maxBackoff {
+			backoff += 5 * time.Second
+		}
 	}
-	req.Header.Set("User-Agent", "wiki-ingest/1.0")
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Cache-Control", "no-cache")
+}
 
-	client := &http.Client{
-		Timeout: 0, // No timeout for streaming
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Fatalf("Failed to connect to SSE stream: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		log.Fatalf("SSE stream returned status: %d", resp.StatusCode)
-	}
-
-	log.Println("Connected to SSE stream, reading events...")
-
-	// --- SSE Parser ---
+// readSSEStream reads the SSE response body and forwards events to Kafka.
+// Returns when the stream ends, context is cancelled, or an error occurs.
+func readSSEStream(ctx context.Context, resp *http.Response, processed, totalReceived *uint64, producer sarama.SyncProducer) error {
 	scanner := bufio.NewScanner(resp.Body)
 	var currentEvent strings.Builder
 	var inData bool
 
 	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			log.Println("Context cancelled, stopping...")
-			return
-		default:
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-
 		line := scanner.Text()
 
-		// Empty line indicates end of event
 		if line == "" {
 			if currentEvent.Len() > 0 {
 				eventData := currentEvent.String()
 				currentEvent.Reset()
 				inData = false
 
-				// Process the event
 				if len(eventData) > 0 {
-					total := atomic.AddUint64(&totalReceived, 1)
-
-					// Log first few events
+					total := atomic.AddUint64(totalReceived, 1)
 					if total <= 5 {
 						log.Printf("Received event #%d, data length: %d", total, len(eventData))
 					}
 
-					// Parse JSON
 					var change WikiChange
 					if err := json.Unmarshal([]byte(eventData), &change); err != nil {
 						if total%1000 == 0 {
@@ -130,45 +166,36 @@ func main() {
 						continue
 					}
 
-					// Skip bot edits
+					targetTopic := topicHumanEdits
 					if change.Bot {
-						if total%1000 == 0 {
-							log.Printf("Received %d total events (%d bots skipped, %d human edits processed)",
-								total, total-atomic.LoadUint64(&processed)-1, atomic.LoadUint64(&processed))
-						}
-						continue
+						targetTopic = topicBotEdits
 					}
 
-					// Marshal filtered struct
 					payload, err := json.Marshal(change)
 					if err != nil {
 						log.Printf("JSON marshal error: %v", err)
 						continue
 					}
 
-					// Publish to Kafka
-					msg := &sarama.ProducerMessage{
-						Topic: kafkaTopic,
+					_, _, err = producer.SendMessage(&sarama.ProducerMessage{
+						Topic: targetTopic,
 						Value: sarama.ByteEncoder(payload),
-					}
-
-					_, _, err = producer.SendMessage(msg)
+					})
 					if err != nil {
-						log.Printf("Kafka send error: %v", err)
+						log.Printf("Kafka send error (%s): %v", targetTopic, err)
 						continue
 					}
 
-					// Increment and log
-					count := atomic.AddUint64(&processed, 1)
+					count := atomic.AddUint64(processed, 1)
 					if count%100 == 0 {
-						log.Printf("Processed %d human edits (total received: %d)", count, atomic.LoadUint64(&totalReceived))
+						log.Printf("Processed %d edits (total received: %d) → topic: %s",
+							count, atomic.LoadUint64(totalReceived), targetTopic)
 					}
 				}
 			}
 			continue
 		}
 
-		// Parse SSE format: "field: value"
 		if strings.HasPrefix(line, "data: ") {
 			data := strings.TrimPrefix(line, "data: ")
 			if inData {
@@ -176,15 +203,11 @@ func main() {
 			}
 			currentEvent.WriteString(data)
 			inData = true
-		} else if strings.HasPrefix(line, "event: ") || strings.HasPrefix(line, "id: ") {
-			// Skip event type and id lines for now
-			continue
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
-		log.Fatalf("Error reading SSE stream: %v", err)
+		return err
 	}
-
-	log.Printf("Shutting down. Total human edits processed: %d", atomic.LoadUint64(&processed))
+	return nil
 }
